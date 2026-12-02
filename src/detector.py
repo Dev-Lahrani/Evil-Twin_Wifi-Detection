@@ -3,6 +3,8 @@ import csv
 import json
 import os
 import re
+import socket
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -11,12 +13,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from dashboard import DashboardServer
-from scapy.all import Dot11, Dot11Beacon, Dot11ProbeResp, RadioTap, sniff
+from radio_identity import CLONE_WINDOW_SECONDS, DEAUTH_WINDOW_SECONDS, SKEW_DISTINCT_PPM, RadioIdentity, fingerprint_trusted, radio_fingerprint, valid_fingerprint
+from scapy.all import Dot11, Dot11Beacon, Dot11Deauth, Dot11Disas, Dot11ProbeResp, RadioTap, sniff
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = PROJECT_ROOT / "config" / "trusted_networks.json"
 DEFAULT_LOG = PROJECT_ROOT / "logs" / "detector.csv"
 CHANNELS = tuple(range(1, 14))
+CHANNELS_5GHZ = (36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165)
+VALID_CHANNELS = frozenset(CHANNELS) | frozenset(CHANNELS_5GHZ)
+LOG_ROTATE_BYTES = 5 * 1024 * 1024
+LOG_ROTATE_KEEP = 3
 SECURITY_MODES = {"Open", "WEP", "WPA", "WPA2/3"}
 BSSID_PATTERN = re.compile(r"^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
 IW_BSS_PATTERN = re.compile(r"^\s*BSS\s+([0-9a-fA-F:]{17})\b")
@@ -95,7 +102,7 @@ class DetectorState:
             for ap in access_points:
                 ap["findings"] = rule_engine(
                     ap.get("ssid", ""), ap["bssid"], ap.get("rssi"), ap.get("channel"),
-                    ap.get("security", "Unknown"), self.trusted_networks,
+                    ap.get("security", "Unknown"), self.trusted_networks, ap.get("radio_fingerprint"),
                 )
                 ap["rule_ids"] = list(dict.fromkeys(
                     match.group(1)
@@ -105,14 +112,14 @@ class DetectorState:
                 expected = self.trusted_networks.get(ap.get("ssid", ""))
                 ap["rule_count"] = len(ap["rule_ids"])
                 ap["rule_capacity"] = (
-                    1 + sum(expected.get(field) is not None for field in ("channel", "security", "rssi_threshold"))
+                    1 + sum(expected.get(field) is not None for field in ("channel", "security", "rssi_threshold", "fingerprint"))
                     if expected else 0
                 )
                 ap["heuristic_rule_score"] = (
                     min(100, round(ap["rule_count"] * 100 / ap["rule_capacity"]))
                     if expected else None
                 )
-                ap["trusted"] = bool(expected and ap.get("bssid", "").lower() == expected["bssid"].lower())
+                ap["trusted"] = bool(expected and (ap.get("bssid", "").lower() == expected["bssid"].lower() or fingerprint_trusted(expected, ap.get("radio_fingerprint"))))
             comparisons = []
             for ssid, expected in self.trusted_networks.items():
                 expected_bssid = expected["bssid"].lower()
@@ -129,7 +136,7 @@ class DetectorState:
                         "security": ap.get("security", "Unknown"),
                         "first_seen": ap.get("first_seen"),
                         "last_seen": ap.get("last_seen"),
-                        "is_trusted_bssid": ap["bssid"].lower() == expected_bssid,
+                        "is_trusted_bssid": ap["bssid"].lower() == expected_bssid or fingerprint_trusted(expected, ap.get("radio_fingerprint")),
                         "bssid_match": ap["bssid"].lower() == expected_bssid,
                         "channel_match": None if expected.get("channel") is None or ap.get("channel") is None else ap.get("channel") == expected.get("channel"),
                         "security_match": None if expected.get("security") is None else ap.get("security", "Unknown") == expected.get("security"),
@@ -629,14 +636,16 @@ def load_trusted_networks(config_path):
         if not isinstance(bssid, str) or not BSSID_PATTERN.fullmatch(bssid):
             raise ValueError(f"Trusted network {ssid!r} needs a valid colon-separated BSSID")
         channel = network.get("channel")
-        if channel is not None and (type(channel) is not int or channel not in CHANNELS):
-            raise ValueError(f"Trusted network {ssid!r} channel must be an integer from 1 to 13")
+        if channel is not None and (type(channel) is not int or channel not in VALID_CHANNELS):
+            raise ValueError(f"Trusted network {ssid!r} channel must be a valid 2.4 GHz (1-13) or 5 GHz channel")
         threshold = network.get("rssi_threshold")
         if threshold is not None and (type(threshold) not in (int, float) or not -100 <= threshold <= 0):
             raise ValueError(f"Trusted network {ssid!r} RSSI threshold must be between -100 and 0 dBm")
         security = network.get("security")
         if security is not None and (not isinstance(security, str) or security not in SECURITY_MODES):
             raise ValueError(f"Trusted network {ssid!r} security must be one of {sorted(SECURITY_MODES)}")
+        if network.get("fingerprint") is not None and not valid_fingerprint(network.get("fingerprint")):
+            raise ValueError(f"Trusted network {ssid!r} fingerprint must be the 12-character radio fingerprint shown by the detector")
     return networks
 
 
@@ -661,14 +670,15 @@ def get_security_mode(frame, packet=None):
     return "WEP" if is_protected else "Open"
 
 
-def rule_engine(ssid, bssid, rssi, channel, security, trusted_networks):
+def rule_engine(ssid, bssid, rssi, channel, security, trusted_networks, fingerprint=None):
     network = trusted_networks.get(ssid)
     if network is None:
         return []
 
     alerts = []
     expected_bssid = network["bssid"]
-    if bssid.lower() != expected_bssid.lower():
+    pending_fingerprint = bool(network.get("fingerprint")) and not fingerprint
+    if bssid.lower() != expected_bssid.lower() and not fingerprint_trusted(network, fingerprint) and not pending_fingerprint:
         alerts.append(f"[HIGH] R-01: BSSID mismatch (observed {bssid}; expected {expected_bssid})")
 
     threshold = network.get("rssi_threshold")
@@ -686,6 +696,13 @@ def rule_engine(ssid, bssid, rssi, channel, security, trusted_networks):
     if expected_security is not None and security != expected_security:
         alerts.append(
             f"[HIGH] R-04: Security-mode mismatch ({security}; expected {expected_security})"
+        )
+
+    expected_fingerprint = network.get("fingerprint")
+    if expected_fingerprint and fingerprint and fingerprint != expected_fingerprint:
+        alerts.append(
+            f"[HIGH] R-09: Radio fingerprint mismatch ({fingerprint}; expected {expected_fingerprint}) "
+            "- different hardware or software is advertising this network"
         )
     return alerts
 
@@ -716,6 +733,13 @@ class EventLogger:
             "message": message,
         })
         self.file.flush()
+        if self.file.tell() >= LOG_ROTATE_BYTES:
+            self.file.close()
+            rotate_log(self.path)
+            self.file = self.path.open("a", newline="", encoding="utf-8")
+            self.writer = csv.DictWriter(self.file, fieldnames=self.FIELDS)
+            self.writer.writeheader()
+            self.file.flush()
         if self.on_write is not None:
             self.on_write({
                 "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -732,7 +756,7 @@ class EventLogger:
         self.file.close()
 
 
-def process_access_point(ssid, bssid, rssi, channel, security, trusted_networks, event_logger, state, dashboard_state=None, frequency_mhz=None):
+def process_access_point(ssid, bssid, rssi, channel, security, trusted_networks, event_logger, state, dashboard_state=None, frequency_mhz=None, radio_evidence=None):
     band = band_from_frequency(frequency_mhz)
     fingerprint_update = None
     if dashboard_state is not None:
@@ -744,6 +768,7 @@ def process_access_point(ssid, bssid, rssi, channel, security, trusted_networks,
             "frequency_mhz": frequency_mhz,
             "band": band,
             "security": security,
+            **((radio_evidence or {}).get("public") or {}),
         })
     if fingerprint_update:
         for change in fingerprint_update["newly_confirmed"]:
@@ -759,7 +784,7 @@ def process_access_point(ssid, bssid, rssi, channel, security, trusted_networks,
         state["access_points"].add(network_key)
         signal = f"{rssi} dBm" if rssi is not None else "RSSI unavailable"
         radio = f"{band} · {frequency_mhz} MHz · channel {channel}" if frequency_mhz is not None else f"band unavailable · channel {channel if channel is not None else 'unavailable'}"
-        print(f"AP: {ssid or '<hidden SSID>'} | {bssid} | {signal} | {radio} | {security}", flush=True)
+        print(f"AP: {ssid or '<hidden SSID>'} | {bssid} | {signal} | {radio} | {security}{fingerprint_note(radio_evidence)}", flush=True)
         event_logger.write("AP", ssid, bssid, rssi, channel, security, "Access point discovered")
 
         if ssid:
@@ -773,27 +798,98 @@ def process_access_point(ssid, bssid, rssi, channel, security, trusted_networks,
                     event_logger.write("ALERT", ssid, bssid, rssi, channel, security, alert)
             other_bssids.add(bssid)
 
-    for alert in rule_engine(ssid, bssid, rssi, channel, security, trusted_networks):
+    for alert in rule_engine(ssid, bssid, rssi, channel, security, trusted_networks, (radio_evidence or {}).get("fingerprint")):
         alert_key = (ssid, bssid, alert.split(":", 1)[0])
         if alert_key in state["alerts"]:
             continue
         state["alerts"].add(alert_key)
         print(f"ALERT: {ssid or '<hidden SSID>'} | {bssid} | {alert}", flush=True)
         event_logger.write("ALERT", ssid, bssid, rssi, channel, security, alert)
+    report_radio_identity(ssid, bssid, rssi, channel, security, radio_evidence, event_logger, state)
+
+
+CAPTURE_FILTER = "type mgt" if shutil.which("tcpdump") else None   # kernel drops data/control frames
+RADIO = RadioIdentity()
+
+
+def emit_alert(ssid, bssid, rssi, channel, security, message, event_logger):
+    print(f"ALERT: {ssid or '<hidden SSID>'} | {bssid} | {message}", flush=True)
+    event_logger.write("ALERT", ssid, bssid, rssi, channel, security, message)
+
+
+def fingerprint_note(radio_evidence):
+    if not radio_evidence or not radio_evidence.get("fingerprint"):
+        return ""
+    return f" | radio {radio_evidence['fingerprint']}"
+
+
+def report_radio_identity(ssid, bssid, rssi, channel, security, radio_evidence, event_logger, state):
+    """R-08 (cloned BSSID) and R-10 (distinct hardware clocks) from physical-layer evidence."""
+    if not radio_evidence:
+        return
+    if radio_evidence["clone"]:
+        key = (ssid, bssid, "R-08")
+        if key not in state["alerts"]:
+            state["alerts"].add(key)
+            detail = f"{radio_evidence['sources']} beacon clocks interleaving ({radio_evidence['switches']} switches in {CLONE_WINDOW_SECONDS}s)"
+            if len(radio_evidence["fingerprints"]) > 1:
+                detail += f"; {len(radio_evidence['fingerprints'])} different radio fingerprints {', '.join(radio_evidence['fingerprints'])}"
+            if len(radio_evidence["source_skews"]) > 1:
+                detail += f"; clock skews {' / '.join(f'{x:+.1f}' for x in radio_evidence['source_skews'])} ppm"
+            emit_alert(ssid, bssid, rssi, channel, security,
+                       f"[HIGH] R-08: Two transmitters are using this BSSID - cloned access point ({detail})", event_logger)
+    skew = radio_evidence.get("skew_ppm")
+    if skew is None or not ssid:
+        return
+    for other in sorted(state["ssids"].get(ssid, ())):
+        if other.lower() == bssid.lower():
+            continue
+        other_skew = RADIO.skew(other)
+        if other_skew is None or abs(skew - other_skew) < SKEW_DISTINCT_PPM:
+            continue
+        key = (ssid, tuple(sorted((bssid.lower(), other.lower()))), "R-10")
+        if key in state["alerts"]:
+            continue
+        state["alerts"].add(key)
+        emit_alert(ssid, bssid, rssi, channel, security,
+                   f"[MEDIUM] R-10: Different physical radio than {other} - hardware clock skew {skew:+.1f} ppm vs {other_skew:+.1f} ppm", event_logger)
+
+
+def handle_deauth(packet, dot11, trusted_networks, event_logger):
+    """R-11: deauthentication/disassociation bursts against a BSSID."""
+    bssid = dot11.addr3 or dot11.addr2
+    if not bssid:
+        return
+    burst = RADIO.observe_deauth(bssid, float(packet.time))
+    if burst is None:
+        return
+    ssid = RADIO.ssid(bssid)
+    trusted = any(network["bssid"].lower() == bssid.lower() for network in trusted_networks.values())
+    severity = "HIGH" if trusted else "MEDIUM"
+    kind = "deauthentication" if packet.haslayer(Dot11Deauth) else "disassociation"
+    emit_alert(ssid, bssid, None, None, "", f"[{severity}] R-11: {kind} burst - {burst} frames in {DEAUTH_WINDOW_SECONDS}s "
+               f"(target {dot11.addr1}){'; trusted network' if trusted else ''} - typical first step of an evil-twin attack", event_logger)
 
 
 def packet_callback(packet, trusted_networks, event_logger, state, dashboard_state=None):
-    if not (packet.haslayer(Dot11Beacon) or packet.haslayer(Dot11ProbeResp)):
-        return
-
     dot11 = packet.getlayer(Dot11)
-    if dot11 is None or not dot11.addr2:
+    if dot11 is None:
+        return
+    if packet.haslayer(Dot11Deauth) or packet.haslayer(Dot11Disas):
+        handle_deauth(packet, dot11, trusted_networks, event_logger)
+        return
+    if not (packet.haslayer(Dot11Beacon) or packet.haslayer(Dot11ProbeResp)) or not dot11.addr2:
         return
 
     frame = packet.getlayer(Dot11Beacon) or packet.getlayer(Dot11ProbeResp)
     radio = packet.getlayer(RadioTap)
+    ssid = get_ssid(frame)
+    fingerprint = None
+    if packet.haslayer(Dot11Beacon):   # probe responses carry a different element set
+        fingerprint = radio_fingerprint(list(information_elements(frame)), getattr(frame, "beacon_interval", None), getattr(frame, "cap", None))
+    radio_evidence = RADIO.observe(dot11.addr2, ssid, getattr(frame, "timestamp", 0), float(packet.time), fingerprint)
     process_access_point(
-        get_ssid(frame),
+        ssid,
         dot11.addr2,
         getattr(radio, "dBm_AntSignal", None) if radio else None,
         get_channel(packet),
@@ -803,6 +899,7 @@ def packet_callback(packet, trusted_networks, event_logger, state, dashboard_sta
         state,
         dashboard_state,
         get_radio_frequency(packet),
+        radio_evidence,
     )
 
 
@@ -872,9 +969,9 @@ def managed_scan_loop(interface, interval, trusted_networks, event_logger, state
                     break
 
 
-def channel_hopper(interface, stop_event, dwell_seconds):
+def channel_hopper(interface, stop_event, dwell_seconds, channels=CHANNELS):
     while not stop_event.is_set():
-        for channel in CHANNELS:
+        for channel in channels:
             if stop_event.is_set():
                 break
             try:
@@ -893,6 +990,52 @@ def channel_hopper(interface, stop_event, dwell_seconds):
                 break
 
 
+def supported_channels(interface, bands="all"):
+    """Channels the adapter may tune to under the current regulatory domain."""
+    wanted = {"2.4": CHANNELS, "5": CHANNELS_5GHZ, "all": CHANNELS + CHANNELS_5GHZ}[bands]
+    try:
+        phy = Path(f"/sys/class/net/{interface}/phy80211/name").read_text(encoding="utf-8").strip()
+        listing = run_command("iw", "phy", phy, "channels").stdout
+    except (OSError, subprocess.CalledProcessError):
+        return list(CHANNELS)
+    enabled = set()
+    for line in listing.splitlines():
+        match = re.search(r"MHz \[(\d+)\]", line)
+        if match and "disabled" not in line:
+            enabled.add(int(match.group(1)))
+    return [channel for channel in wanted if channel in enabled] or list(CHANNELS)
+
+
+def dashboard_hosts():
+    """Names/addresses the dashboard is reachable on right now (IPs change per hotspot session)."""
+    hosts = [f"{socket.gethostname()}.local"]
+    try:
+        output = run_command("ip", "-4", "-o", "addr", "show", "scope", "global").stdout
+    except (OSError, subprocess.CalledProcessError):
+        return hosts
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) > 3 and not fields[1].startswith(("docker", "br-", "veth")):
+            hosts.append(fields[3].split("/")[0])
+    return hosts
+
+
+def rotate_log(path, limit=LOG_ROTATE_BYTES, keep=LOG_ROTATE_KEEP):
+    """Shift path -> path.1 -> ... -> path.<keep> once it exceeds limit bytes."""
+    path = Path(path)
+    try:
+        if path.stat().st_size < limit:
+            return
+    except FileNotFoundError:
+        return
+    for index in range(keep - 1, 0, -1):
+        older = path.with_name(f"{path.name}.{index}")
+        if older.exists():
+            older.replace(path.with_name(f"{path.name}.{index + 1}"))
+    path.replace(path.with_name(f"{path.name}.1"))
+    print(f"Rotated {path.name} (over {limit // (1024 * 1024)} MB); older events are in {path.name}.1", flush=True)
+
+
 def validate_dashboard_config(networks, scan_interval):
     if not isinstance(networks, dict):
         raise ValueError("trusted_networks must be a JSON object keyed by SSID")
@@ -905,14 +1048,16 @@ def validate_dashboard_config(networks, scan_interval):
         if not isinstance(bssid, str) or not BSSID_PATTERN.fullmatch(bssid):
             raise ValueError(f"Trusted network {ssid!r} needs a valid colon-separated BSSID")
         channel = network.get("channel")
-        if channel is not None and (type(channel) is not int or channel not in CHANNELS):
-            raise ValueError(f"Trusted network {ssid!r} channel must be an integer from 1 to 13")
+        if channel is not None and (type(channel) is not int or channel not in VALID_CHANNELS):
+            raise ValueError(f"Trusted network {ssid!r} channel must be a valid 2.4 GHz (1-13) or 5 GHz channel")
         threshold = network.get("rssi_threshold")
         if threshold is not None and (type(threshold) not in (int, float) or not -100 <= threshold <= 0):
             raise ValueError(f"Trusted network {ssid!r} RSSI threshold must be between -100 and 0 dBm")
         security = network.get("security")
         if security is not None and (not isinstance(security, str) or security not in SECURITY_MODES):
             raise ValueError(f"Trusted network {ssid!r} security must be one of {sorted(SECURITY_MODES)}")
+        if network.get("fingerprint") is not None and not valid_fingerprint(network.get("fingerprint")):
+            raise ValueError(f"Trusted network {ssid!r} fingerprint must be the 12-character radio fingerprint shown by the detector")
 
 
 def set_scanner_running(dashboard_state, value):
@@ -984,8 +1129,11 @@ def start_dashboard(args, dashboard_state, trusted_networks, stop_event):
         server.server.server_close()
         raise SystemExit(f"Could not start dashboard on {args.dashboard_host}:{args.dashboard_port}: {error}") from error
     scheme = "https" if args.dashboard_cert else "http"
-    display_host = args.dashboard_host if args.dashboard_host not in ("0.0.0.0", "::") else "<Pi-address>"
-    print(f"Dashboard: {scheme}://{display_host}:{server.address[1]}/", flush=True)
+    if args.dashboard_host in ("0.0.0.0", "::"):
+        for host in dashboard_hosts():
+            print(f"Dashboard: {scheme}://{host}:{server.address[1]}/", flush=True)
+    else:
+        print(f"Dashboard: {scheme}://{args.dashboard_host}:{server.address[1]}/", flush=True)
     if not password:
         print("Dashboard is read-only; set EVILTWIN_DASHBOARD_PASSWORD and configure TLS to enable controls.", flush=True)
     return server
@@ -1001,6 +1149,10 @@ def main():
         help="monitor-mode packet capture or periodic scans while connected (default: monitor)",
     )
     parser.add_argument("--dwell", type=float, default=1.0, help="seconds to spend on each channel in monitor mode")
+    parser.add_argument(
+        "--bands", choices=("2.4", "5", "all"), default="all",
+        help="bands to hop in monitor mode, limited to channels the adapter allows (default: all)",
+    )
     parser.add_argument(
         "--scan-interval",
         type=float,
@@ -1029,6 +1181,7 @@ def main():
     except ValueError as error:
         raise SystemExit(str(error)) from error
 
+    rotate_log(args.log)
     try:
         event_logger = EventLogger(args.log)
     except OSError as error:
@@ -1056,9 +1209,20 @@ def main():
             event_logger.close()
             raise SystemExit(f"Could not read event history {args.log}: {error}") from error
     event_logger.on_write = dashboard_state.record_event
+    for stale in args.fingerprints.parent.glob(f".{args.fingerprints.name}.*.tmp"):
+        stale.unlink(missing_ok=True)
     try:
         dashboard_state.fingerprint_store = FingerprintStore(args.fingerprints)
-    except (OSError, ValueError) as error:
+    except ValueError as error:
+        quarantine = args.fingerprints.with_name(f"{args.fingerprints.name}.corrupt-{int(time.time())}")
+        print(f"Warning: {error}. Moved it to {quarantine.name}; starting a fresh fingerprint store.", flush=True)
+        try:
+            args.fingerprints.replace(quarantine)
+            dashboard_state.fingerprint_store = FingerprintStore(args.fingerprints)
+        except (OSError, ValueError) as retry_error:
+            event_logger.close()
+            raise SystemExit(str(retry_error)) from retry_error
+    except OSError as error:
         event_logger.close()
         raise SystemExit(str(error)) from error
     dashboard_server = None
@@ -1110,6 +1274,7 @@ def main():
         detail = getattr(error, "stderr", None) or str(error)
         event_logger.close()
         raise SystemExit(f"Could not enable monitor mode on {args.interface}: {detail}") from error
+    hop_channels = supported_channels(args.interface, args.bands)
 
     dashboard_state.scanner_running = True
     try:
@@ -1121,14 +1286,15 @@ def main():
         raise
     hopper = threading.Thread(
         target=channel_hopper,
-        args=(args.interface, stop_event, args.dwell),
+        args=(args.interface, stop_event, args.dwell, hop_channels),
         daemon=True,
     )
     hopper.start()
-    print("Scanning channels 1-13. Press Ctrl+C to stop.", flush=True)
+    print(f"Hopping {len(hop_channels)} channel(s): {' '.join(map(str, hop_channels))}. Press Ctrl+C to stop.", flush=True)
     try:
         sniff(
             iface=args.interface,
+            filter=CAPTURE_FILTER,
             prn=lambda packet: packet_callback(packet, trusted_networks, event_logger, state, dashboard_state),
             store=False,
         )

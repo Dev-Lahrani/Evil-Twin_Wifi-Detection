@@ -40,6 +40,15 @@ The detector evaluates each observed AP against trusted configuration and learne
 - **R-06 [MEDIUM]**: Multiple BSSIDs advertising the same SSID.
 - **R-07 [MEDIUM]**: Persistent fingerprint drift (band/channel/security/strong-signal drift confirmed across spaced observations).
 
+### 2.2b Physical-layer identity rules (R-08 .. R-11, monitor mode)
+These look at the transmitter hardware itself, which an attacker cannot clone by copying the SSID/BSSID/channel/security:
+- **R-08 [HIGH]**: Two transmitters behind one BSSID. Beacon TSF clocks split into interleaving offset clusters, which means a cloned AP.
+- **R-09 [HIGH]**: Radio fingerprint mismatch: a hash of the beacon element layout, rates and capabilities differs from the trusted `fingerprint`.
+- **R-10 [MEDIUM]**: Different physical radio: two BSSIDs for one SSID have hardware clock skews more than 10 ppm apart.
+- **R-11 [HIGH/MEDIUM]**: Deauthentication/disassociation burst (>=10 frames in 10 s), the usual first step of an evil-twin attack.
+
+**Trust by radio, not MAC:** add `"fingerprint": "<12 hex>"` (shown on the AP line in the log and under the BSSID in the dashboard) to a trusted network. A BSSID change with a matching fingerprint is not flagged, which handles phone hotspots that randomise their BSSID.
+
 ### 2.3 Persistent RF fingerprinting (observational, not authorization)
 - Stored in `logs/fingerprints.json`.
 - Learns baseline after **3 spaced sightings** (`>=20s` apart).
@@ -120,9 +129,10 @@ Edit `config/trusted_networks.json`.
 Validation constraints:
 - `trusted_networks`: object keyed by SSID
 - `bssid`: required, MAC format `aa:bb:cc:dd:ee:ff`
-- `channel`: optional, integer `1..13`
+- `channel`: optional, integer `1..13` (2.4 GHz) or a 5 GHz channel `36..165`
 - `rssi_threshold`: optional, `-100..0`
 - `security`: optional, one of `Open | WEP | WPA | WPA2/3`
+- `fingerprint`: optional, 12 hex chars radio fingerprint (trust survives BSSID randomisation)
 
 Detailed property semantics: see `docs/CONFIG_AND_DATA_REFERENCE.md`.
 
